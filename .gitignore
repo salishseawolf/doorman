@@ -4,3 +4,5 @@
 .env
 .env.*
 *service-account-token*
+# Per-machine mise settings (e.g. which 1Password account the host tasks use).
+mise.local.toml

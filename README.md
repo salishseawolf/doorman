@@ -184,8 +184,10 @@ podman run -d --name doorman --network agents \
 
 ## Development
 Every tool is pinned in `mise.toml`: Rust 1.100.1 with clippy, rustfmt and the musl targets, zig
-and cargo-zigbuild for cross-compiling, the 1Password CLI, jq and kubectl. The CLI is the same version the
-Containerfile copies from `docker.io/1password/op`, so bump them together.
+and cargo-zigbuild for cross-compiling, gitleaks, jq and kubectl. The 1Password CLI is the exception:
+the host tasks (`sa:rotate`, `local:*`) need the one from 1Password's package, signed in through the
+desktop app, which only accepts that copy. The tests use a fake `op`, and the image copies `op` from
+`docker.io/1password/op`.
 ```sh
 mise run test          # unit + end-to-end tests (fake upstream, fake `op`)
 mise run lint          # rustfmt --check + clippy -D warnings
@@ -194,6 +196,7 @@ mise run image [tag]   # multi-arch image from dist/ (no qemu needed)
 mise run check-config  # validate examples/doorman.toml
 mise run manifests     # render deploy/kubernetes and validate its config
 mise run sa:rotate     # HOST: new expiring 1Password service account (see above)
+mise run local:up      # HOST: run doorman here against real 1Password + YNAB (then local:smoke, local:down)
 mise run secrets       # scan the git history and working tree for secrets (gitleaks)
 mise run hooks         # enable the git hooks, once per clone
 ```

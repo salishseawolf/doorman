@@ -3,8 +3,9 @@ rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "x86_64-u
 # zig is the C cross-compiler (for aws-lc-sys) that lets one host build static binaries for every arch.
 zig = "0.17.1"
 "aqua:rust-cross/cargo-zigbuild" = "0.25.0"
-# Same version as the docker.io/1password/op image the Containerfile copies op from; used by tests and local runs.
-"aqua:1password/cli" = "2.43.0"
+# No 1Password CLI here: the host tasks (sa:rotate, local:*) need the one 1Password's package
+# installs, because the desktop app only talks to that (setgid) copy; a mise copy would shadow it in
+# this directory. Tests use a fake `op`, and the image takes `op` from 1Password's own image.
 # Builds the 1Password item JSON in `sa:rotate`, so the new token never appears in argv or the terminal.
 jq = "1.8.2"
 # Renders the example manifests (same version as pi-cluster).
@@ -120,6 +121,20 @@ echo "Token: op://$store/$item/credential"
 echo "Next: re-encrypt the deployment's token Secret from that reference, confirm doorman works,"
 echo "then revoke the previous service account in 1Password (Developer > Service Accounts)."
 """
+
+[tasks."local:up"]
+description = "HOST: run doorman locally against the real 1Password vault and YNAB (see scripts/local.sh)."
+usage = 'arg "[image]" default="ghcr.io/salishseawolf/doorman:main"'
+# Review scripts/local.sh before running: it runs with your 1Password access.
+run = 'scripts/local.sh up "${usage_image:-ghcr.io/salishseawolf/doorman:main}"'
+
+[tasks."local:smoke"]
+description = "HOST: check the local doorman allows what it should and refuses the rest."
+run = "scripts/local.sh smoke"
+
+[tasks."local:down"]
+description = "HOST: stop the local doorman and delete its token, key and config."
+run = "scripts/local.sh down"
 
 [tasks.claude]
 description = "Start the Claude Code container for this project."
