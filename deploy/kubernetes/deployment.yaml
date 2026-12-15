@@ -28,7 +28,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: doorman
-          image: ghcr.io/OWNER/doorman:VERSION # placeholder: pin by digest once published
+          # Published by CI with build provenance (`gh attestation verify oci://<image> -R salishseawolf/doorman`).
+          # Pin by digest: ghcr.io/salishseawolf/doorman:<version>@sha256:<digest>
+          image: ghcr.io/salishseawolf/doorman:0.1.0
           args: ["serve", "--config", "/etc/doorman/doorman.toml"]
           ports:
             - name: http

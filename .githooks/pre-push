@@ -1,0 +1,22 @@
+#!/bin/sh
+# Before anything leaves the machine: scans every commit being pushed for secrets, then runs the
+# same lint and tests as CI. Enable once per clone with `mise run hooks`.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+if ! command -v mise >/dev/null 2>&1; then
+  echo "pre-push: mise is required (https://mise.jdx.dev)" >&2
+  exit 1
+fi
+remote="$1"
+zero=0000000000000000000000000000000000000000
+# stdin: <local ref> <local sha> <remote ref> <remote sha>, one line per ref being pushed.
+while read -r _ local_sha _ remote_sha; do
+  case "$local_sha" in "$zero") continue ;; esac # branch deletion
+  case "$remote_sha" in
+    "$zero") range="$local_sha --not --remotes=$remote" ;; # new branch: commits not on the remote yet
+    *) range="$remote_sha..$local_sha" ;;
+  esac
+  mise exec -- gitleaks git --log-opts="$range" --config .gitleaks.toml --redact --no-banner -v
+done
+mise run lint
+mise run test

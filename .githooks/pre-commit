@@ -1,0 +1,11 @@
+#!/bin/sh
+# Blocks commits that add secrets (see .gitleaks.toml) or unformatted Rust.
+# Enable once per clone with `mise run hooks`; skip once with `git commit --no-verify`.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+if ! command -v mise >/dev/null 2>&1; then
+  echo "pre-commit: mise is required (https://mise.jdx.dev)" >&2
+  exit 1
+fi
+mise exec -- gitleaks git --pre-commit --staged --config .gitleaks.toml --redact --no-banner -v
+mise exec -- cargo fmt --check

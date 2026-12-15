@@ -1,0 +1,35 @@
+# Secret scanning for doorman (gitleaks): the default rules plus doorman's own credential shapes.
+# Used by the git hooks (.githooks/) and CI (.github/workflows/ci.yml); run by hand with
+# `mise run secrets`.
+
+[extend]
+useDefault = true
+
+# A real client key from `doorman keygen`. Test keys ("dmk_agent") are deliberately short.
+[[rules]]
+id = "doorman-client-key"
+description = "doorman client key"
+regex = '''\bdmk_[0-9a-f]{64}\b'''
+keywords = ["dmk_"]
+
+# doorman's one root secret: it can read everything in the Doorman vault.
+[[rules]]
+id = "onepassword-service-account-token"
+description = "1Password service account token"
+regex = '''\bops_eyJ[A-Za-z0-9_=+/-]{40,}'''
+keywords = ["ops_eyj"]
+
+# Files that should never be committed, whatever they contain: local credential files and
+# environment files. Matched by path alone.
+[[rules]]
+id = "credential-file"
+description = "Credential or environment file"
+path = '''(^|/)(\.env(\.[^/]*)?|[^/]*service-account-token[^/]*|kubeconfig|[^/]*\.kubeconfig|id_(rsa|ecdsa|ed25519))$'''
+
+[allowlist]
+description = "Public values that look secret"
+# Client key hashes: the config stores SHA-256 hashes of keys precisely so it is safe to commit.
+regexes = ['''key_sha256\s*=\s*"[0-9a-f]{64}"''']
+regexTarget = "line"
+# Build output (`mise run secrets` also scans the working tree): binaries, never committed.
+paths = ['''(^|/)(target|dist)/''']

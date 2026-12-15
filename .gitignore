@@ -1,2 +1,6 @@
 /target/
 /dist/
+# Local credentials: also blocked by the secret scan (.gitleaks.toml).
+.env
+.env.*
+*service-account-token*

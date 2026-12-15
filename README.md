@@ -188,4 +188,19 @@ mise run image [tag]   # multi-arch image from dist/ (no qemu needed)
 mise run check-config  # validate examples/doorman.toml
 mise run manifests     # render deploy/kubernetes and validate its config
 mise run sa:rotate     # HOST: new expiring 1Password service account (see above)
+mise run secrets       # scan the git history and working tree for secrets (gitleaks)
+mise run hooks         # enable the git hooks, once per clone
 ```
+The hooks (`.githooks/`) block a commit that adds a secret or unformatted Rust, and a push whose
+commits contain a secret or fail lint or tests. Secret rules are gitleaks' defaults plus doorman's
+own in `.gitleaks.toml`: client keys (`dmk_…`), 1Password service account tokens (`ops_…`), and
+credential files by name (`.env`, `*service-account-token*`, kubeconfigs, SSH keys). CI
+(`.github/workflows/ci.yml`) scans the full history, runs lint, tests and both config checks, and
+builds the binaries and the image on every push to `main`, every PR and every version tag.
+
+**Publishing.** Pushes to `main` publish `ghcr.io/salishseawolf/doorman:main` and `:sha-<short>`.
+To release, bump `version` in `Cargo.toml`, commit, and push a matching tag (`git tag v0.2.0 &&
+git push origin v0.2.0`): CI refuses a tag that doesn't match, then publishes `:0.2.0` and `:latest`
+and creates a GitHub release with both binaries and `SHA256SUMS`. The image and binaries carry
+signed build provenance; check an image before deploying it with
+`gh attestation verify oci://ghcr.io/salishseawolf/doorman:0.2.0 -R salishseawolf/doorman`.
