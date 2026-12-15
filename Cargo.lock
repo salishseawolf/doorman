@@ -340,14 +340,15 @@ dependencies = [
 name = "doorman"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "axum",
  "bytes",
  "clap",
+ "futures-util",
  "getrandom 0.4.4",
  "hex",
  "jiff",
- "memchr",
  "percent-encoding",
  "reqwest",
  "rustix",

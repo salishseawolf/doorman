@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -90,6 +91,24 @@ async fn setup() -> Env {
             get(|| async { ([("content-encoding", "gzip")], "\x1f\u{8b}compressed") }),
         )
         .route(
+            "/api/split",
+            get(|| async {
+                // The credential split across chunks, with no Content-Length (chunked).
+                let (a, b) = SECRET.split_at(7);
+                let chunks = ["echo: ".to_owned(), a.to_owned(), format!("{b} done")];
+                Body::from_stream(futures_util::stream::iter(
+                    chunks.map(Ok::<_, std::io::Error>),
+                ))
+            }),
+        )
+        .route(
+            "/api/big-chunked",
+            get(|| async {
+                let chunks = (0..8).map(|_| Ok::<_, std::io::Error>("y".repeat(512)));
+                Body::from_stream(futures_util::stream::iter(chunks))
+            }),
+        )
+        .route(
             "/api/big",
             get(|| async { "x".repeat(4096).into_response() }),
         )
@@ -117,7 +136,7 @@ inject = {{ header = "Authorization", value = "Bearer {{credential}}" }}
 forward_headers = ["x-request-id"]
 [[routes.api.allow]]
 methods = ["GET", "HEAD"]
-paths = ["/v1/**", "/leak", "/redirect", "/big", "/gzip"]
+paths = ["/v1/**", "/leak", "/redirect", "/big", "/big-chunked", "/gzip", "/split"]
 [[routes.api.allow]]
 methods = ["POST"]
 paths = ["/v1/plans/*/notes"]
@@ -364,7 +383,26 @@ async fn does_not_follow_redirects() {
 #[tokio::test]
 async fn caps_response_size() {
     let env = setup().await;
+    // Content-Length over the cap: refused before anything is sent.
     assert_eq!(env.get("/api/big", Some(AGENT_KEY)).await.status(), 502);
+    // Chunked: the cap is only hit mid-stream, so the response is aborted, never ended cleanly.
+    let resp = env.get("/api/big-chunked", Some(AGENT_KEY)).await;
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.bytes().await.is_err(),
+        "a truncated body must not look complete"
+    );
+}
+
+#[tokio::test]
+async fn redacts_credential_split_across_chunks() {
+    let env = setup().await;
+    let resp = env.get("/api/split", Some(AGENT_KEY)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        "echo: [REDACTED-BY-DOORMAN] done"
+    );
 }
 
 #[tokio::test]

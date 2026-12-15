@@ -4,12 +4,13 @@
 //! credentials are fetched by [`crate::onepassword::OpClient`] on a schedule and served from memory.
 //!
 //! Each value is held once, in an `Arc<Secret>` together with its ready-made header value and the
-//! encoded forms the leak guard searches for, so requests share it instead of each building their
+//! leak guard's matcher for its echoed forms, so requests share it instead of each building their
 //! own copy.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use axum::http::HeaderValue;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use zeroize::Zeroizing;
@@ -31,13 +32,15 @@ pub struct Secret {
     header: Option<HeaderValue>,
     /// The value as sent in a query parameter.
     query: Zeroizing<String>,
-    /// Every form an upstream might echo the value back in (raw, percent-encoded, JSON-escaped),
-    /// longest first, for the leak guard.
-    leak_forms: Vec<Zeroizing<Vec<u8>>>,
+    /// Finds every form an upstream might echo the value back in (raw, percent-encoded,
+    /// JSON-escaped) in one pass, for the leak guard.
+    leaks: AhoCorasick,
+    /// Length of the longest form.
+    longest_leak: usize,
 }
 
 impl Secret {
-    fn new(
+    pub(crate) fn new(
         value: Zeroizing<String>,
         header_template: Option<&str>,
         describe: &str,
@@ -57,11 +60,17 @@ impl Secret {
             None => None,
         };
         let query = Zeroizing::new(utf8_percent_encode(&value, QUERY_COMPONENT).to_string());
-        let leak_forms = leak_forms(&value, &query);
+        let forms = leak_forms(&value, &query);
+        let longest_leak = forms.iter().map(|f| f.len()).max().unwrap_or(0);
+        let leaks = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(forms.iter().map(|f| f.as_slice()))
+            .map_err(|e| format!("{describe}: building the leak guard: {e}"))?;
         Ok(Self {
             header,
             query,
-            leak_forms,
+            leaks,
+            longest_leak,
         })
     }
 
@@ -72,14 +81,17 @@ impl Secret {
 
     /// Whether `haystack` contains the credential in any form it might be echoed in.
     pub fn found_in(&self, haystack: &[u8]) -> bool {
-        self.leak_forms
-            .iter()
-            .any(|form| memchr::memmem::find(haystack, form).is_some())
+        self.leaks.is_match(haystack)
     }
 
-    /// The forms [`found_in`](Self::found_in) looks for, longest first.
-    pub fn leak_forms(&self) -> impl Iterator<Item = &[u8]> {
-        self.leak_forms.iter().map(|f| f.as_slice())
+    /// The matcher behind [`found_in`](Self::found_in): leftmost-longest over every echoed form.
+    pub fn leaks(&self) -> &AhoCorasick {
+        &self.leaks
+    }
+
+    /// Length of the longest echoed form, i.e. how much a streaming search must hold back.
+    pub fn longest_leak(&self) -> usize {
+        self.longest_leak
     }
 
     /// The rendered header value; cloning it shares the bytes rather than copying them.
@@ -109,8 +121,6 @@ fn leak_forms(value: &str, query: &str) -> Vec<Zeroizing<Vec<u8>>> {
             forms.push(c);
         }
     }
-    // Longest first, so a shorter form inside a longer one doesn't leave part of it behind.
-    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     forms
 }
 
@@ -253,7 +263,5 @@ mod tests {
             assert!(secret.found_in(echo.as_bytes()), "{echo}");
         }
         assert!(!secret.found_in(b"a/b c"));
-        let lens: Vec<usize> = secret.leak_forms().map(<[u8]>::len).collect();
-        assert!(lens.windows(2).all(|w| w[0] >= w[1]), "{lens:?}");
     }
 }

@@ -3,7 +3,7 @@
 
 listen = "0.0.0.0:8080"
 # max_request_bytes = 1048576        # 1 MiB
-# max_response_bytes = 67108864      # 64 MiB (responses are buffered so echoed credentials can be redacted)
+# max_response_bytes = 67108864      # 64 MiB (streamed, not buffered; larger bodies are refused or aborted)
 # upstream_timeout_secs = 60
 
 # 1Password: `op` credentials are read with a service account token and cached in memory.

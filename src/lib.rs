@@ -10,6 +10,7 @@ pub mod hardening;
 pub mod kubernetes;
 pub mod matcher;
 pub mod onepassword;
+pub mod redact;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -27,14 +28,14 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::credential::{Credential, Secret};
+use crate::credential::Credential;
 use crate::kubernetes::{Identity, TokenReviewer};
 use crate::matcher::{PathPattern, split_path};
 use crate::onepassword::OpClient;
+use crate::redact::Redactor;
 
 /// Header clients may use instead of `Authorization: Bearer <key>`.
 pub const KEY_HEADER: &str = "x-doorman-key";
-const REDACTED: &[u8] = b"[REDACTED-BY-DOORMAN]";
 
 /// Request headers passed upstream by default. Everything else (notably Authorization and Cookie)
 /// is dropped.
@@ -334,15 +335,15 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-struct Audit<'a> {
-    client: &'a str,
-    route: &'a str,
-    method: &'a Method,
-    path: &'a str,
+struct Audit {
+    client: String,
+    route: String,
+    method: Method,
+    path: String,
     started: Instant,
 }
 
-impl Audit<'_> {
+impl Audit {
     fn log(&self, status: StatusCode, outcome: &str, response_bytes: usize) -> StatusCode {
         tracing::info!(
             target: "audit",
@@ -373,10 +374,10 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
         None => (String::new(), "/".to_owned()),
     };
     let mut audit = Audit {
-        client: "-",
-        route: &route_name,
-        method: &method,
-        path: &rest,
+        client: "-".to_owned(),
+        route: route_name.clone(),
+        method: method.clone(),
+        path: rest.clone(),
         started,
     };
 
@@ -402,7 +403,7 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
             );
         }
     };
-    audit.client = &client.name;
+    audit.client = client.name.clone();
     if client.expires.is_some_and(|e| Timestamp::now() >= e) {
         audit.log(StatusCode::UNAUTHORIZED, "denied: client expired", 0);
         return error(StatusCode::UNAUTHORIZED, "client access has expired");
@@ -510,7 +511,7 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
         .body(body)
         .send()
         .await;
-    let mut upstream = match upstream {
+    let upstream = match upstream {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(route = %route_name, "upstream request failed: {}", e.without_url());
@@ -532,85 +533,129 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
         response_headers.append(name.clone(), value.clone());
     }
 
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        match upstream.chunk().await {
-            Ok(Some(chunk)) => {
-                if buf.len() + chunk.len() > gate.max_response_bytes {
-                    audit.log(
-                        StatusCode::BAD_GATEWAY,
-                        "error: upstream response too large",
-                        buf.len(),
-                    );
-                    return error(StatusCode::BAD_GATEWAY, "upstream response too large");
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!(route = %route_name, "reading upstream response failed: {}", e.without_url());
-                audit.log(
-                    StatusCode::BAD_GATEWAY,
-                    "error: upstream response failed",
-                    buf.len(),
-                );
-                return error(StatusCode::BAD_GATEWAY, "upstream response failed");
-            }
-        }
-    }
     // doorman asks for `identity`; a compressed body can't be searched for the credential.
     let compressed = response_headers
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
-    if compressed && !buf.is_empty() {
+    let has_body = method != Method::HEAD
+        && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+    if compressed && has_body {
         tracing::warn!(route = %route_name, "upstream sent a compressed response despite Accept-Encoding: identity");
         audit.log(
             StatusCode::BAD_GATEWAY,
             "error: upstream response compressed",
-            buf.len(),
+            0,
         );
         return error(
             StatusCode::BAD_GATEWAY,
             "upstream sent a compressed response",
         );
     }
-    let body = redact(buf, &secret, &route_name);
+    if upstream
+        .content_length()
+        .is_some_and(|n| n > gate.max_response_bytes as u64)
+    {
+        audit.log(
+            StatusCode::BAD_GATEWAY,
+            "error: upstream response too large",
+            0,
+        );
+        return error(StatusCode::BAD_GATEWAY, "upstream response too large");
+    }
 
-    let len = body.len();
-    let mut response = Response::new(Body::from(body));
+    let relay = Relay {
+        upstream,
+        redactor: Redactor::new(secret),
+        max_bytes: gate.max_response_bytes,
+        received: 0,
+        sent: 0,
+        audit,
+        status,
+        outcome: "error: client went away",
+        done: false,
+    };
+    let mut response = Response::new(Body::from_stream(relay.into_stream()));
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
-    audit.log(status, "allowed", len);
     response
 }
 
-/// Replaces any occurrence of the credential, in any of its echoed forms, in an upstream response
-/// body.
-fn redact(mut body: Vec<u8>, secret: &Secret, route: &str) -> Bytes {
-    if !secret.found_in(&body) {
-        return Bytes::from(body);
-    }
-    tracing::warn!(
-        route,
-        "upstream echoed the credential in a response body; redacted it"
-    );
-    // Longest form first, so a shorter form inside a longer one doesn't leave part of it behind.
-    for form in secret.leak_forms() {
-        if memchr::memmem::find(&body, form).is_none() {
-            continue;
-        }
-        let mut out = Vec::with_capacity(body.len());
-        let mut last = 0;
-        for i in memchr::memmem::find_iter(&body, form) {
-            if i < last {
-                continue;
+/// Streams an upstream body to the client through the redactor. The status and headers are sent
+/// first, so a failure partway through (upstream error, size cap) aborts the response instead of
+/// ending it cleanly, and the client sees a truncated body rather than a complete-looking one. The
+/// audit line is written when the relay is dropped: at the end of the body, on failure, or when
+/// the client goes away.
+struct Relay {
+    upstream: reqwest::Response,
+    redactor: Redactor,
+    max_bytes: usize,
+    received: usize,
+    sent: usize,
+    audit: Audit,
+    status: StatusCode,
+    outcome: &'static str,
+    done: bool,
+}
+
+impl Relay {
+    fn into_stream(self) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+        futures_util::stream::unfold(self, |mut relay| async move {
+            let item = relay.next().await?;
+            if let Ok(bytes) = &item {
+                relay.sent += bytes.len();
             }
-            out.extend_from_slice(&body[last..i]);
-            out.extend_from_slice(REDACTED);
-            last = i + form.len();
-        }
-        out.extend_from_slice(&body[last..]);
-        body = out;
+            Some((item, relay))
+        })
     }
-    Bytes::from(body)
+
+    /// The next non-empty piece of redacted body, an error that aborts the response, or `None`
+    /// once the body is complete.
+    async fn next(&mut self) -> Option<std::io::Result<Bytes>> {
+        if self.done {
+            return None;
+        }
+        loop {
+            match self.upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    self.received += chunk.len();
+                    if self.received > self.max_bytes {
+                        return Some(self.fail("error: upstream response too large"));
+                    }
+                    let out = self.redactor.push(&chunk);
+                    if !out.is_empty() {
+                        return Some(Ok(out));
+                    }
+                }
+                Ok(None) => {
+                    self.done = true;
+                    self.outcome = "allowed";
+                    let out = self.redactor.finish();
+                    return (!out.is_empty()).then_some(Ok(out));
+                }
+                Err(e) => {
+                    tracing::warn!(route = %self.audit.route, "reading upstream response failed: {}", e.without_url());
+                    return Some(self.fail("error: upstream response failed"));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, outcome: &'static str) -> std::io::Result<Bytes> {
+        self.done = true;
+        self.outcome = outcome;
+        Err(std::io::Error::other(outcome))
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if self.redactor.redactions() > 0 {
+            tracing::warn!(
+                route = %self.audit.route,
+                redactions = self.redactor.redactions(),
+                "upstream echoed the credential in a response body; redacted it"
+            );
+        }
+        self.audit.log(self.status, self.outcome, self.sent);
+    }
 }

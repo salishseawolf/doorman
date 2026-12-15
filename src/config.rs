@@ -20,8 +20,8 @@ pub struct Config {
     /// Largest request body accepted from a client.
     #[serde(default = "default_max_request_bytes")]
     pub max_request_bytes: usize,
-    /// Largest upstream response doorman will buffer (responses are buffered so the credential
-    /// can be redacted if an upstream ever echoes it back).
+    /// Largest upstream response body doorman will relay. Bodies are streamed, not buffered; a
+    /// larger declared Content-Length gets 502, and a chunked body that grows past it is aborted.
     #[serde(default = "default_max_response_bytes")]
     pub max_response_bytes: usize,
     #[serde(default = "default_upstream_timeout_secs")]

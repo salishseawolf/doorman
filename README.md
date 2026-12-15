@@ -28,7 +28,10 @@ configured by one TOML file, so it runs on any container platform: Kubernetes, p
   The client's `Authorization` and `Cookie` headers are always dropped, and `Set-Cookie` is never returned.
 - **Leak guard.** If an upstream echoes the credential back, raw, percent-encoded or JSON-escaped,
   doorman drops that response header or redacts it in the body (`[REDACTED-BY-DOORMAN]`) and logs
-  a warning. Upstreams are asked for uncompressed responses; a compressed body can't be checked, so
+  a warning. Bodies are streamed: redaction holds back only a few bytes at a time, so an echo split
+  across chunks is still caught. If the upstream fails partway through, or the body passes
+  `max_response_bytes`, the response is aborted (never ended cleanly), so a truncated body can't
+  pass for a complete one. Upstreams are asked for uncompressed responses; a compressed body can't be checked, so
   it gets 502.
 - **Fails closed.** If a route's credential is missing, requests get 503 and the route never sends an unauthenticated request upstream.
   File credentials are re-read when the file changes, so rotating a Kubernetes Secret needs no restart.
@@ -42,8 +45,10 @@ configured by one TOML file, so it runs on any container platform: Kubernetes, p
   copies of a credential made inside libraries (HTTP buffers, header values, URLs) don't linger.
   Measured after 300 proxied requests: 2 copies of the secret in memory (the live value and its
   header) versus 20 without the allocator.
-- **One copy per credential.** Each value is held once, with its rendered header and the encoded
-  forms the leak guard searches for, in a shared `Secret`. Requests share it, and credential buffers doorman owns are zeroized when dropped.
+- **One copy per credential.** Each value is held once, with its rendered header and the leak
+  guard's matcher for its echoed forms, in a shared `Secret`. Requests share it, and credential
+  buffers doorman owns are zeroized when dropped. (The "2 copies" figure above predates the
+  matcher, which keeps its own copies of each form; re-measure before relying on it.)
 
 Limits: root on the host (or anything with `CAP_SYS_PTRACE` over the pod) can still read live
 memory, and hyper briefly holds the plaintext header while encrypting it. The `op` child process is
@@ -93,8 +98,8 @@ alone may not revoke one. Review changes to this task before running it, because
 1Password access and agents can edit this repo.
 
 What it doesn't do: TLS on its own listener (run it on a private network or behind a mesh),
-streaming responses (bodies are buffered up to `max_response_bytes` so they can be redacted), or
-WebSockets.
+WebSockets, or long-lived streams: `upstream_timeout_secs` (default 60 s) covers the whole response,
+body included.
 
 ## Configuration
 See [`examples/doorman.toml`](examples/doorman.toml). In short:
