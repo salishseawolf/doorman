@@ -86,6 +86,10 @@ async fn setup() -> Env {
             }),
         )
         .route(
+            "/api/gzip",
+            get(|| async { ([("content-encoding", "gzip")], "\x1f\u{8b}compressed") }),
+        )
+        .route(
             "/api/big",
             get(|| async { "x".repeat(4096).into_response() }),
         )
@@ -113,7 +117,7 @@ inject = {{ header = "Authorization", value = "Bearer {{credential}}" }}
 forward_headers = ["x-request-id"]
 [[routes.api.allow]]
 methods = ["GET", "HEAD"]
-paths = ["/v1/**", "/leak", "/redirect", "/big"]
+paths = ["/v1/**", "/leak", "/redirect", "/big", "/gzip"]
 [[routes.api.allow]]
 methods = ["POST"]
 paths = ["/v1/plans/*/notes"]
@@ -366,15 +370,23 @@ async fn caps_response_size() {
 #[tokio::test]
 async fn query_injection_replaces_client_value() {
     let env = setup().await;
-    assert_eq!(
-        env.get("/querykey/items?api_key=evil&page=2", Some(AGENT_KEY))
-            .await
-            .status(),
-        200
-    );
+    let resp = env
+        .get("/querykey/items?api_key=evil&page=2", Some(AGENT_KEY))
+        .await;
+    assert_eq!(resp.status(), 200);
     let body = env.last();
     assert_eq!(body["path"], "/q/items");
-    assert_eq!(body["query"], "page=2&api%5Fkey=query%20secret%26%3D");
+    assert_eq!(body["query"], "page=2&api_key=query%20secret%26%3D");
+    // The upstream echoes the query back; the encoded credential must be redacted too.
+    let echoed = resp.text().await.unwrap();
+    assert!(!echoed.contains("query%20secret%26%3D"), "{echoed}");
+    assert!(echoed.contains("api_key=[REDACTED-BY-DOORMAN]"), "{echoed}");
+}
+
+#[tokio::test]
+async fn refuses_compressed_responses() {
+    let env = setup().await;
+    assert_eq!(env.get("/api/gzip", Some(AGENT_KEY)).await.status(), 502);
 }
 
 #[tokio::test]

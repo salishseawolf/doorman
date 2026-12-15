@@ -27,7 +27,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
-use crate::credential::Credential;
+use crate::credential::{Credential, Secret};
 use crate::kubernetes::{Identity, TokenReviewer};
 use crate::matcher::{PathPattern, split_path};
 use crate::onepassword::OpClient;
@@ -469,11 +469,8 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
         });
         pairs.push(format!(
             "{}={}",
-            percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC),
-            percent_encoding::utf8_percent_encode(
-                secret.value(),
-                percent_encoding::NON_ALPHANUMERIC
-            )
+            percent_encoding::utf8_percent_encode(name, credential::QUERY_COMPONENT),
+            secret.query_value()
         ));
     }
     let query = Zeroizing::new(pairs.join("&"));
@@ -528,7 +525,7 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
         if DROP_RESPONSE.contains(&name.as_str()) {
             continue;
         }
-        if memchr::memmem::find(value.as_bytes(), secret.value().as_bytes()).is_some() {
+        if secret.found_in(value.as_bytes()) {
             tracing::warn!(route = %route_name, header = %name, "upstream echoed the credential in a response header; dropped it");
             continue;
         }
@@ -561,7 +558,23 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
             }
         }
     }
-    let body = redact(buf, secret.value().as_bytes(), &route_name);
+    // doorman asks for `identity`; a compressed body can't be searched for the credential.
+    let compressed = response_headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if compressed && !buf.is_empty() {
+        tracing::warn!(route = %route_name, "upstream sent a compressed response despite Accept-Encoding: identity");
+        audit.log(
+            StatusCode::BAD_GATEWAY,
+            "error: upstream response compressed",
+            buf.len(),
+        );
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "upstream sent a compressed response",
+        );
+    }
+    let body = redact(buf, &secret, &route_name);
 
     let len = body.len();
     let mut response = Response::new(Body::from(body));
@@ -571,25 +584,33 @@ async fn handle(State(gate): State<Arc<Gate>>, req: Request) -> Response {
     response
 }
 
-/// Replaces any occurrence of the credential in an upstream response body.
-fn redact(body: Vec<u8>, credential: &[u8], route: &str) -> Bytes {
-    if credential.is_empty() || memchr::memmem::find(&body, credential).is_none() {
+/// Replaces any occurrence of the credential, in any of its echoed forms, in an upstream response
+/// body.
+fn redact(mut body: Vec<u8>, secret: &Secret, route: &str) -> Bytes {
+    if !secret.found_in(&body) {
         return Bytes::from(body);
     }
     tracing::warn!(
         route,
         "upstream echoed the credential in a response body; redacted it"
     );
-    let mut out = Vec::with_capacity(body.len());
-    let mut last = 0;
-    for i in memchr::memmem::find_iter(&body, credential) {
-        if i < last {
+    // Longest form first, so a shorter form inside a longer one doesn't leave part of it behind.
+    for form in secret.leak_forms() {
+        if memchr::memmem::find(&body, form).is_none() {
             continue;
         }
-        out.extend_from_slice(&body[last..i]);
-        out.extend_from_slice(REDACTED);
-        last = i + credential.len();
+        let mut out = Vec::with_capacity(body.len());
+        let mut last = 0;
+        for i in memchr::memmem::find_iter(&body, form) {
+            if i < last {
+                continue;
+            }
+            out.extend_from_slice(&body[last..i]);
+            out.extend_from_slice(REDACTED);
+            last = i + form.len();
+        }
+        out.extend_from_slice(&body[last..]);
+        body = out;
     }
-    out.extend_from_slice(&body[last..]);
-    Bytes::from(out)
+    Bytes::from(body)
 }

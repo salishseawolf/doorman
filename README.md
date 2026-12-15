@@ -26,8 +26,10 @@ configured by one TOML file, so it runs on any container platform: Kubernetes, p
   the path that's checked is the path that's sent.
 - **Header hygiene.** Only a small safe set of request headers is forwarded (plus any extras listed per route).
   The client's `Authorization` and `Cookie` headers are always dropped, and `Set-Cookie` is never returned.
-- **Leak guard.** If an upstream echoes the credential back, doorman drops that response header
-  or redacts it in the body (`[REDACTED-BY-DOORMAN]`) and logs a warning.
+- **Leak guard.** If an upstream echoes the credential back, raw, percent-encoded or JSON-escaped,
+  doorman drops that response header or redacts it in the body (`[REDACTED-BY-DOORMAN]`) and logs
+  a warning. Upstreams are asked for uncompressed responses; a compressed body can't be checked, so
+  it gets 502.
 - **Fails closed.** If a route's credential is missing, requests get 503 and the route never sends an unauthenticated request upstream.
   File credentials are re-read when the file changes, so rotating a Kubernetes Secret needs no restart.
 
@@ -40,8 +42,8 @@ configured by one TOML file, so it runs on any container platform: Kubernetes, p
   copies of a credential made inside libraries (HTTP buffers, header values, URLs) don't linger.
   Measured after 300 proxied requests: 2 copies of the secret in memory (the live value and its
   header) versus 20 without the allocator.
-- **One copy per credential.** Each value is held once, with its rendered header, in a shared
-  `Secret`. Requests share it, and credential buffers doorman owns are zeroized when dropped.
+- **One copy per credential.** Each value is held once, with its rendered header and the encoded
+  forms the leak guard searches for, in a shared `Secret`. Requests share it, and credential buffers doorman owns are zeroized when dropped.
 
 Limits: root on the host (or anything with `CAP_SYS_PTRACE` over the pod) can still read live
 memory, and hyper briefly holds the plaintext header while encrypting it. The `op` child process is

@@ -3,22 +3,37 @@
 //! Kubernetes Secret (or re-created podman secret) is picked up without a restart. 1Password
 //! credentials are fetched by [`crate::onepassword::OpClient`] on a schedule and served from memory.
 //!
-//! Each value is held once, in an `Arc<Secret>` together with its ready-made header value, so
-//! requests share it instead of each building their own copy.
+//! Each value is held once, in an `Arc<Secret>` together with its ready-made header value and the
+//! encoded forms the leak guard searches for, so requests share it instead of each building their
+//! own copy.
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use axum::http::HeaderValue;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use zeroize::Zeroizing;
 
 use crate::config::CredentialSource;
 use crate::onepassword::OpClient;
 
-/// A credential value plus, for header injection, the finished header value.
+/// Characters percent-encoded in a query parameter name or value: everything except unreserved
+/// characters (RFC 3986), so the form sent upstream is the form upstreams most often echo back.
+pub const QUERY_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// A credential value: its echoed forms, its query encoding and, for header injection, the
+/// finished header value.
 pub struct Secret {
-    value: Zeroizing<String>,
     header: Option<HeaderValue>,
+    /// The value as sent in a query parameter.
+    query: Zeroizing<String>,
+    /// Every form an upstream might echo the value back in (raw, percent-encoded, JSON-escaped),
+    /// longest first, for the leak guard.
+    leak_forms: Vec<Zeroizing<Vec<u8>>>,
 }
 
 impl Secret {
@@ -41,17 +56,78 @@ impl Secret {
             }
             None => None,
         };
-        Ok(Self { value, header })
+        let query = Zeroizing::new(utf8_percent_encode(&value, QUERY_COMPONENT).to_string());
+        let leak_forms = leak_forms(&value, &query);
+        Ok(Self {
+            header,
+            query,
+            leak_forms,
+        })
     }
 
-    pub fn value(&self) -> &str {
-        &self.value
+    /// The value percent-encoded for a query parameter.
+    pub fn query_value(&self) -> &str {
+        &self.query
+    }
+
+    /// Whether `haystack` contains the credential in any form it might be echoed in.
+    pub fn found_in(&self, haystack: &[u8]) -> bool {
+        self.leak_forms
+            .iter()
+            .any(|form| memchr::memmem::find(haystack, form).is_some())
+    }
+
+    /// The forms [`found_in`](Self::found_in) looks for, longest first.
+    pub fn leak_forms(&self) -> impl Iterator<Item = &[u8]> {
+        self.leak_forms.iter().map(|f| f.as_slice())
     }
 
     /// The rendered header value; cloning it shares the bytes rather than copying them.
     pub fn header(&self) -> Option<&HeaderValue> {
         self.header.as_ref()
     }
+}
+
+/// The raw value; percent-encoded as doorman sends it, with lowercase hex, with `+` for spaces,
+/// and with every non-alphanumeric byte encoded; and JSON-escaped, with and without `\/`.
+fn leak_forms(value: &str, query: &str) -> Vec<Zeroizing<Vec<u8>>> {
+    let json = Zeroizing::new(serde_json::to_string(value).expect("a string serializes"));
+    let json = &json[1..json.len() - 1];
+    let candidates = [
+        value.to_owned(),
+        query.to_owned(),
+        lowercase_hex(query),
+        query.replace("%20", "+"),
+        utf8_percent_encode(value, NON_ALPHANUMERIC).to_string(),
+        json.to_owned(),
+        json.replace('/', "\\/"),
+    ];
+    let mut forms: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    for c in candidates {
+        let c = Zeroizing::new(c.into_bytes());
+        if !forms.iter().any(|f| **f == *c) {
+            forms.push(c);
+        }
+    }
+    // Longest first, so a shorter form inside a longer one doesn't leave part of it behind.
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms
+}
+
+/// `%2F` → `%2f`: the same encoding with lowercase hex digits.
+fn lowercase_hex(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut hex_left = 0;
+    for c in encoded.chars() {
+        if hex_left > 0 {
+            out.push(c.to_ascii_lowercase());
+            hex_left -= 1;
+        } else {
+            hex_left = if c == '%' { 2 } else { 0 };
+            out.push(c);
+        }
+    }
+    out
 }
 
 pub struct Credential {
@@ -154,5 +230,30 @@ impl Credential {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leak_forms_cover_encoded_and_escaped_echoes() {
+        let secret = Secret::new(Zeroizing::new("a/b c\"d-e".into()), None, "test").unwrap();
+        assert_eq!(secret.query_value(), "a%2Fb%20c%22d-e");
+        for echo in [
+            "a/b c\"d-e",
+            "a%2Fb%20c%22d-e",
+            "a%2fb%20c%22d-e",
+            "a%2Fb+c%22d-e",
+            "a%2Fb%20c%22d%2De",
+            "a/b c\\\"d-e",
+            "a\\/b c\\\"d-e",
+        ] {
+            assert!(secret.found_in(echo.as_bytes()), "{echo}");
+        }
+        assert!(!secret.found_in(b"a/b c"));
+        let lens: Vec<usize> = secret.leak_forms().map(<[u8]>::len).collect();
+        assert!(lens.windows(2).all(|w| w[0] >= w[1]), "{lens:?}");
     }
 }
