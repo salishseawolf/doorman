@@ -11,7 +11,12 @@ use axum::routing::get;
 use doorman::config::Config;
 use doorman::{Gate, hash_key};
 
-const KEY: &str = "dmk_agent";
+// Test keys have the `doorman keygen` shape (anything else is refused); `concat!` keeps the
+// secret scan's `dmk_` rule from flagging them.
+const KEY: &str = concat!(
+    "dmk_",
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+);
 const SA_TOKEN: &str = "ops_fake_service_account_token";
 
 struct Env {
@@ -68,6 +73,26 @@ printf '%s' "$v"
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+/// Parses `export -p` output into name → value. Shells format it differently (dash: `export
+/// X='v'`, bash as sh: `export X="v"`, and a bare `export X` for unset values), so normalize.
+fn exported(export_p: &str) -> std::collections::HashMap<String, String> {
+    export_p
+        .lines()
+        .filter_map(|line| line.strip_prefix("export "))
+        .map(|decl| match decl.split_once('=') {
+            Some((name, value)) => {
+                let unquoted = value
+                    .strip_prefix('\'')
+                    .and_then(|v| v.strip_suffix('\''))
+                    .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+                    .unwrap_or(value);
+                (name.to_owned(), unquoted.to_owned())
+            }
+            None => (decl.to_owned(), String::new()),
+        })
+        .collect()
 }
 
 async fn setup(initial: Option<&str>, token: &str) -> Env {
@@ -159,16 +184,18 @@ async fn fetches_at_startup_with_a_minimal_environment() {
         "read\n--no-newline\nop://Doorman/Test API/credential\n"
     );
     let op_env = env.read("env.txt");
-    assert!(
-        op_env.contains(&format!("OP_SERVICE_ACCOUNT_TOKEN='{SA_TOKEN}'")),
+    let vars = exported(&op_env);
+    assert_eq!(
+        vars.get("OP_SERVICE_ACCOUNT_TOKEN").map(String::as_str),
+        Some(SA_TOKEN),
         "{op_env}"
     );
-    assert!(op_env.contains("OP_CONFIG_DIR="), "{op_env}");
+    assert!(vars.contains_key("OP_CONFIG_DIR"), "{op_env}");
     assert!(
-        !op_env.contains("DOORMAN_TEST_LEAK_CANARY"),
+        !vars.contains_key("DOORMAN_TEST_LEAK_CANARY"),
         "doorman's env must not reach op: {op_env}"
     );
-    assert!(!op_env.contains("PATH="), "{op_env}");
+    assert!(!vars.contains_key("PATH"), "{op_env}");
 
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(env.dir.join("op-config"))

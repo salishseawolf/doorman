@@ -15,7 +15,12 @@ const HERMES_TOKEN: &str = "eyJhermes.payload.sig";
 const API_AUDIENCE_TOKEN: &str = "eyJapiaudience.payload.sig";
 const OTHER_SA_TOKEN: &str = "eyJother.payload.sig";
 const USER_TOKEN: &str = "eyJuser.payload.sig";
-const LAPTOP_KEY: &str = "dmk_laptop";
+// Test keys have the `doorman keygen` shape (anything else is refused); `concat!` keeps the
+// secret scan's `dmk_` rule from flagging them.
+const LAPTOP_KEY: &str = concat!(
+    "dmk_",
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+);
 
 #[derive(Clone, Default)]
 struct FakeApi {

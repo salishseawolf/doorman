@@ -292,6 +292,9 @@ impl Gate {
             };
         }
 
+        if !is_key(bearer) {
+            return Auth::Denied("not a doorman key");
+        }
         let hash: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
         // Compare against every client so timing doesn't reveal which one matched.
         let mut found = None;
@@ -320,6 +323,16 @@ pub fn keygen() -> (String, String) {
     let key = format!("dmk_{}", hex::encode(bytes));
     let hash = hash_key(&key);
     (key, hash)
+}
+
+/// Whether `key` has the shape `doorman keygen` produces: `dmk_` and 64 lowercase hex digits, i.e.
+/// 256 random bits. Anything else is refused before it's hashed. The config stores a plain SHA-256
+/// of each key, which is safe to publish only because a key like this can't be guessed; refusing
+/// other shapes means a weak key (`dmk_changeme`) can't be configured at all.
+pub fn is_key(key: &str) -> bool {
+    key.strip_prefix("dmk_").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 pub fn hash_key(key: &str) -> String {

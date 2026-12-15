@@ -2,11 +2,11 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use doorman::config::Config;
 use doorman::hardening::{ZeroizingAlloc, harden_process};
-use doorman::{Gate, hash_key, keygen, router};
+use doorman::{Gate, hash_key, is_key, keygen, router};
 
 /// Wipe freed heap memory so stray copies of credentials don't linger (see `hardening`).
 #[global_allocator]
@@ -41,7 +41,7 @@ enum Command {
     },
     /// Generate a new client key. Give the key to the client; put the hash in the config.
     Keygen,
-    /// Print the SHA-256 hash of a client key read from stdin.
+    /// Print the SHA-256 hash of a client key (from `keygen`) read from stdin.
     Hash,
 }
 
@@ -101,6 +101,11 @@ async fn main() -> Result<()> {
         Command::Hash => {
             let mut key = String::new();
             std::io::stdin().read_to_string(&mut key)?;
+            if !is_key(key.trim()) {
+                bail!(
+                    "not a doorman key: expected dmk_ and 64 lowercase hex digits, as printed by `doorman keygen`"
+                );
+            }
             println!("{}", hash_key(&key));
         }
     }

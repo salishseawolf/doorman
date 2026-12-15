@@ -150,6 +150,12 @@ token mounted. Only JWT-shaped tokens are ever sent to the API server, never doo
 **Outside the cluster: doorman keys.** `doorman keygen` prints a `dmk_…` key for the agent and its hash
 for the config. Keys are compared in constant time against every client. Give them an `expires`
 date and rotate them like any API key.
+
+The config holds a plain (unsalted) SHA-256 of each key. That's safe to commit because a key is 256
+random bits: no salt or slow hash would make it harder to guess, and a fast hash keeps
+authentication cheap. To keep it that way, doorman only accepts keys in the `keygen` format
+(`dmk_` + 64 lowercase hex digits): any other bearer is refused before it's hashed, and `doorman
+hash` refuses to hash one, so a weak, guessable key can't be configured.
 ```sh
 curl -H "Authorization: Bearer $DOORMAN_KEY" http://doorman:8080/ynab/v1/plans
 ```

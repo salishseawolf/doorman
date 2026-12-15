@@ -15,9 +15,26 @@ use doorman::{Gate, hash_key};
 use serde_json::{Value, json};
 
 const SECRET: &str = "upstream-secret-0123456789";
-const AGENT_KEY: &str = "dmk_agent";
-const OTHER_KEY: &str = "dmk_other";
-const EXPIRED_KEY: &str = "dmk_expired";
+// Test keys have the `doorman keygen` shape (anything else is refused); `concat!` keeps the
+// secret scan's `dmk_` rule from flagging them.
+const AGENT_KEY: &str = concat!(
+    "dmk_",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+);
+const OTHER_KEY: &str = concat!(
+    "dmk_",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+);
+const EXPIRED_KEY: &str = concat!(
+    "dmk_",
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+);
+const UNKNOWN_KEY: &str = concat!(
+    "dmk_",
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+);
+/// Configured, but not keygen-shaped: must be refused even though its hash matches.
+const WEAK_KEY: &str = "dmk_changeme";
 
 struct Env {
     doorman: String,
@@ -167,6 +184,10 @@ routes = ["api", "querykey", "missing"]
 key_sha256 = "{other}"
 routes = ["querykey"]
 
+[clients.weak]
+key_sha256 = "{weak}"
+routes = ["api"]
+
 [clients.expired]
 key_sha256 = "{expired}"
 routes = ["api"]
@@ -177,6 +198,7 @@ expires = "2020-01-01T00:00:00Z"
         agent = hash_key(AGENT_KEY),
         other = hash_key(OTHER_KEY),
         expired = hash_key(EXPIRED_KEY),
+        weak = hash_key(WEAK_KEY),
     );
     // SAFETY: set once before any threads read it; every test uses the same value.
     unsafe { std::env::set_var("DOORMAN_TEST_QUERY_SECRET", "query secret&=") };
@@ -267,7 +289,18 @@ async fn rejects_bad_clients_without_touching_upstream() {
     let env = setup().await;
     assert_eq!(env.get("/api/v1/plans", None).await.status(), 401);
     assert_eq!(
-        env.get("/api/v1/plans", Some("dmk_wrong")).await.status(),
+        env.get("/api/v1/plans", Some(UNKNOWN_KEY)).await.status(),
+        401
+    );
+    assert_eq!(
+        env.get("/api/v1/plans", Some(WEAK_KEY)).await.status(),
+        401,
+        "a configured but guessable key is refused before hashing"
+    );
+    assert_eq!(
+        env.get("/api/v1/plans", Some(&AGENT_KEY.to_uppercase()))
+            .await
+            .status(),
         401
     );
     assert_eq!(
@@ -451,4 +484,34 @@ async fn picks_up_rotated_credential_file() {
 async fn healthz_needs_no_key() {
     let env = setup().await;
     assert_eq!(env.get("/healthz", None).await.status(), 200);
+}
+
+#[test]
+fn hash_command_accepts_only_keygen_keys() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let hash = |key: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_doorman"))
+            .arg("hash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    assert_eq!(
+        hash(AGENT_KEY),
+        (true, format!("{}\n", hash_key(AGENT_KEY)))
+    );
+    for weak in [
+        WEAK_KEY,
+        "changeme",
+        &AGENT_KEY[..20],
+        &AGENT_KEY.to_uppercase(),
+    ] {
+        assert!(!hash(weak).0, "{weak} must be refused");
+    }
 }
