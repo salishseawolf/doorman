@@ -121,7 +121,9 @@ jobs:
           podman build --platform linux/amd64,linux/arm64 --manifest doorman \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" .
-          printf '%s' "$REGISTRY_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Docker's credential file, which podman also reads: the attestation step pushes to the
+          # registry too and only looks there.
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for tag in "${tags[@]}"; do
             podman manifest push --all --digestfile digest doorman "docker://$image:$tag"
           done

@@ -210,3 +210,6 @@ git push origin v0.2.0`): CI refuses a tag that doesn't match, then publishes `:
 and creates a GitHub release with both binaries and `SHA256SUMS`. The image and binaries carry
 signed build provenance; check an image before deploying it with
 `gh attestation verify oci://ghcr.io/salishseawolf/doorman:0.2.0 -R salishseawolf/doorman`.
+
+Planned hardening (policy engine, signed requests, zero-trust items) is in
+[`docs/roadmap.md`](docs/roadmap.md).
