@@ -1,0 +1,18 @@
+# Example deployment. The real one lives in the cluster repo (pi-cluster, via Flux); this is the
+# reference for what doorman needs. Render with `mise run manifests`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: doorman
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  # The 1Password service account token Secret is NOT here: create it from your secret store
+  # (SOPS in pi-cluster), e.g. Secret `doorman-op-token` with key `token`, filled from
+  # op://Private/Doorman Service Account/credential (see `mise run sa:rotate`).
+configMapGenerator:
+  - name: doorman-config
+    files:
+      - doorman.toml

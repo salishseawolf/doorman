@@ -1,0 +1,35 @@
+# How an in-cluster agent authenticates to doorman (not part of the kustomization). The kubelet
+# mounts a token for audience "doorman" that expires after 10 minutes and is rotated automatically;
+# the agent sends the file's current contents as `Authorization: Bearer …`. It's useless against the
+# API server (wrong audience) and stops working once the pod is deleted.
+# doorman config:  [clients.hermes]  kubernetes = { namespace = "hermes", service_account = "hermes" }
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-example
+  namespace: hermes
+  labels:
+    doorman.wolfbox.dev/client: "true" # allowed through doorman's network policy
+spec:
+  serviceAccountName: hermes
+  automountServiceAccountToken: false # no API-server token needed for this
+  containers:
+    - name: agent
+      image: example/agent
+      env:
+        - name: DOORMAN_URL
+          value: http://doorman.doorman.svc:8080
+        - name: DOORMAN_TOKEN_FILE # re-read before each request: the kubelet rotates it
+          value: /var/run/secrets/doorman/token
+      volumeMounts:
+        - name: doorman-token
+          mountPath: /var/run/secrets/doorman
+          readOnly: true
+  volumes:
+    - name: doorman-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: doorman
+              expirationSeconds: 600
+              path: token

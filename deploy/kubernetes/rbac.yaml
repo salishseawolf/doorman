@@ -1,0 +1,23 @@
+# doorman's own identity. Its only API permission is TokenReview (via system:auth-delegator), used
+# to verify clients' service account tokens. It needs no access to Secrets: the kubelet mounts them.
+#
+# Keep the namespace locked down: RBAC is additive, so the protection is what you DON'T grant.
+# Nobody but Flux (and cluster admins) should have get/list/watch on secrets, or create on
+# pods/exec, pods/attach or pods/ephemeralcontainers, in this namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: doorman
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: doorman-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: doorman
+    namespace: doorman

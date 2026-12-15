@@ -1,0 +1,60 @@
+# doorman example config. Safe to commit: credentials are referenced by 1Password secret reference,
+# file or env, and client keys are stored only as SHA-256 hashes (`doorman keygen`).
+
+listen = "0.0.0.0:8080"
+# max_request_bytes = 1048576        # 1 MiB
+# max_response_bytes = 67108864      # 64 MiB (responses are buffered so echoed credentials can be redacted)
+# upstream_timeout_secs = 60
+
+# 1Password: `op` credentials are read with a service account token and cached in memory.
+# Service accounts can't see personal/Private vaults: keep agent secrets in a dedicated vault
+# (here "Doorman") and give the service account read-only access to just that vault.
+[onepassword]
+token_file = "/run/secrets/doorman/op-service-account-token"   # required for `op` credentials; file only
+# op_path = "op"            # /usr/local/bin/op in the image
+# config_dir = "/tmp/op"    # default: private dir under $TMPDIR (needs a writable /tmp)
+# refresh_secs = 3600       # re-read every secret this often
+# retry_secs = 60           # after a failed read (last good value stays in use)
+# timeout_secs = 30
+
+# ---------------------------------------------------------------------------------------------
+# Routes: one per upstream API. Clients call http://doorman:8080/<route>/<path>.
+# ---------------------------------------------------------------------------------------------
+
+[routes.ynab]
+upstream = "https://api.ynab.com"
+credential = { op = "op://Doorman/YNAB API/token" }    # or { file = "/run/secrets/doorman/ynab" } / { env = "YNAB_TOKEN" }
+inject = { header = "Authorization", value = "Bearer {credential}" }
+
+# Read-only: every YNAB read is a GET under /v1.
+[[routes.ynab.allow]]
+methods = ["GET", "HEAD"]
+paths = ["/v1/**"]
+
+# Example of a narrow write grant, if one is ever wanted:
+# [[routes.ynab.allow]]
+# methods = ["PATCH"]
+# paths = ["/v1/plans/*/transactions/*"]
+
+# An API that takes its key as a query parameter instead of a header:
+# [routes.weather]
+# upstream = "https://api.example-weather.com/data/3.0"
+# credential = { file = "/run/secrets/doorman/weather" }
+# inject = { query = "appid" }
+# [[routes.weather.allow]]
+# methods = ["GET"]
+# paths = ["/onecall"]
+
+# ---------------------------------------------------------------------------------------------
+# Clients: each agent gets its own key and only the routes listed.
+# ---------------------------------------------------------------------------------------------
+
+# In-cluster agents can use their Kubernetes service account instead of a key:
+# [clients.hermes]
+# kubernetes = { namespace = "hermes", service_account = "hermes" }
+# routes = ["ynab"]
+
+[clients.workstation]
+key_sha256 = "844102d80a777269a75545381b759de00d411405af37c181af7a9f136af4d4e7"   # placeholder; replace via `doorman keygen`
+routes = ["ynab"]
+# expires = "2027-01-31T00:00:00Z"

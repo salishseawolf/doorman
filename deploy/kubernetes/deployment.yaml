@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: doorman
+  labels:
+    app.kubernetes.io/name: doorman
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: doorman
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: doorman
+    spec:
+      serviceAccountName: doorman
+      # Needed: doorman's own token (and the cluster CA) for TokenReview calls.
+      automountServiceAccountToken: true
+      shareProcessNamespace: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: doorman
+          image: ghcr.io/OWNER/doorman:VERSION # placeholder: pin by digest once published
+          args: ["serve", "--config", "/etc/doorman/doorman.toml"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/doorman
+              readOnly: true
+            - name: op-token
+              mountPath: /run/secrets/doorman
+              readOnly: true
+            # `op` needs a writable config dir; memory-backed so nothing touches the node's disk.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: doorman-config
+        - name: op-token
+          secret:
+            secretName: doorman-op-token
+            defaultMode: 0440 # group-readable via fsGroup, nothing else
+            items:
+              - key: token
+                path: op-service-account-token
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

@@ -1,0 +1,158 @@
+//! Credentials are read from a file, an environment variable or 1Password, never from the config
+//! itself. File credentials are cached and re-read when the file's mtime changes, so a rotated
+//! Kubernetes Secret (or re-created podman secret) is picked up without a restart. 1Password
+//! credentials are fetched by [`crate::onepassword::OpClient`] on a schedule and served from memory.
+//!
+//! Each value is held once, in an `Arc<Secret>` together with its ready-made header value, so
+//! requests share it instead of each building their own copy.
+
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use axum::http::HeaderValue;
+use zeroize::Zeroizing;
+
+use crate::config::CredentialSource;
+use crate::onepassword::OpClient;
+
+/// A credential value plus, for header injection, the finished header value.
+pub struct Secret {
+    value: Zeroizing<String>,
+    header: Option<HeaderValue>,
+}
+
+impl Secret {
+    fn new(
+        value: Zeroizing<String>,
+        header_template: Option<&str>,
+        describe: &str,
+    ) -> Result<Self, String> {
+        let value = Zeroizing::new(value.trim().to_owned());
+        if value.is_empty() {
+            return Err(format!("{describe} is empty"));
+        }
+        let header = match header_template {
+            Some(template) => {
+                let rendered = Zeroizing::new(template.replace("{credential}", &value));
+                let mut header = HeaderValue::from_str(&rendered)
+                    .map_err(|_| format!("{describe} is not a valid header value"))?;
+                header.set_sensitive(true);
+                Some(header)
+            }
+            None => None,
+        };
+        Ok(Self { value, header })
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The rendered header value; cloning it shares the bytes rather than copying them.
+    pub fn header(&self) -> Option<&HeaderValue> {
+        self.header.as_ref()
+    }
+}
+
+pub struct Credential {
+    source: CredentialSource,
+    /// `inject.value` for header routes, so the header is rendered once per value.
+    header_template: Option<String>,
+    /// File credentials: the secret and the mtime it was read at.
+    file_cache: Mutex<Option<(SystemTime, Arc<Secret>)>>,
+    /// Env credentials: read once.
+    env_cache: Mutex<Option<Arc<Secret>>>,
+    /// 1Password credentials: the last secret fetched, and the last error if the latest fetch failed.
+    op_cache: Mutex<(Option<Arc<Secret>>, Option<String>)>,
+}
+
+impl Credential {
+    pub fn new(source: CredentialSource, header_template: Option<String>) -> Self {
+        Self {
+            source,
+            header_template,
+            file_cache: Mutex::new(None),
+            env_cache: Mutex::new(None),
+            op_cache: Mutex::new((None, None)),
+        }
+    }
+
+    /// Where the credential comes from, for log messages (never the value).
+    pub fn describe(&self) -> String {
+        match &self.source {
+            CredentialSource::File(p) => format!("file {p}"),
+            CredentialSource::Env(v) => format!("env {v}"),
+            CredentialSource::Op(r) => format!("1Password {r}"),
+        }
+    }
+
+    pub fn is_onepassword(&self) -> bool {
+        matches!(self.source, CredentialSource::Op(_))
+    }
+
+    fn secret(&self, value: Zeroizing<String>) -> Result<Arc<Secret>, String> {
+        Secret::new(value, self.header_template.as_deref(), &self.describe()).map(Arc::new)
+    }
+
+    pub fn get(&self) -> Result<Arc<Secret>, String> {
+        match &self.source {
+            CredentialSource::Env(var) => {
+                let mut cache = self.env_cache.lock().unwrap();
+                if let Some(secret) = &*cache {
+                    return Ok(secret.clone());
+                }
+                let value = Zeroizing::new(
+                    std::env::var(var).map_err(|_| format!("env {var} is not set"))?,
+                );
+                let secret = self.secret(value)?;
+                *cache = Some(secret.clone());
+                Ok(secret)
+            }
+            CredentialSource::File(path) => {
+                let mtime = std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .map_err(|e| format!("file {path}: {e}"))?;
+                let mut cache = self.file_cache.lock().unwrap();
+                if let Some((cached_mtime, secret)) = &*cache
+                    && *cached_mtime == mtime
+                {
+                    return Ok(secret.clone());
+                }
+                let value = Zeroizing::new(
+                    std::fs::read_to_string(path).map_err(|e| format!("file {path}: {e}"))?,
+                );
+                let secret = self.secret(value)?;
+                *cache = Some((mtime, secret.clone()));
+                Ok(secret)
+            }
+            CredentialSource::Op(reference) => match &*self.op_cache.lock().unwrap() {
+                (Some(secret), _) => Ok(secret.clone()),
+                (None, Some(error)) => Err(error.clone()),
+                (None, None) => Err(format!("1Password {reference} not fetched yet")),
+            },
+        }
+    }
+
+    /// Fetches a 1Password credential again. On failure the last good value stays in use.
+    /// A no-op for other sources.
+    pub async fn refresh(&self, op: &OpClient) -> Result<(), String> {
+        let CredentialSource::Op(reference) = &self.source else {
+            return Ok(());
+        };
+        let result = op
+            .read(reference)
+            .await
+            .and_then(|value| self.secret(value));
+        let mut cache = self.op_cache.lock().unwrap();
+        match result {
+            Ok(secret) => {
+                *cache = (Some(secret), None);
+                Ok(())
+            }
+            Err(e) => {
+                cache.1 = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+}

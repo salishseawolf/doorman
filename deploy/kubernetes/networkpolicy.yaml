@@ -1,0 +1,39 @@
+# Ingress only from pods labelled as doorman clients (any namespace) and kubelet probes; egress only
+# to DNS, the API server (TokenReview), the upstream APIs and 1Password. Check 1Password's docs for
+# the full list of hosts the CLI uses with service accounts before relying on the pattern below.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: doorman
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: doorman
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            doorman.wolfbox.dev/client: "true"
+          matchExpressions:
+            - { key: io.kubernetes.pod.namespace, operator: Exists }
+      toPorts:
+        - ports: [{ port: "8080", protocol: TCP }]
+    - fromEntities: [host]
+      toPorts:
+        - ports: [{ port: "8080", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports: [{ port: "53", protocol: ANY }]
+          rules:
+            dns: [{ matchPattern: "*" }]
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports: [{ port: "6443", protocol: TCP }]
+    - toFQDNs:
+        - matchName: api.ynab.com
+        - matchPattern: "*.1password.com"
+      toPorts:
+        - ports: [{ port: "443", protocol: TCP }]

@@ -1,0 +1,27 @@
+# doorman config for the Kubernetes example (mounted at /etc/doorman/doorman.toml).
+
+[onepassword]
+token_file = "/run/secrets/doorman/op-service-account-token"
+# Defaults: op_path = "op", config dir under /tmp (memory emptyDir), refresh hourly.
+
+# [kubernetes] defaults fit in-cluster use: API server from KUBERNETES_SERVICE_HOST, doorman's own
+# token and CA from /var/run/secrets/kubernetes.io/serviceaccount, audience "doorman", 60 s cache.
+
+[routes.ynab]
+upstream = "https://api.ynab.com"
+credential = { op = "op://Doorman/YNAB API/token" }
+inject = { header = "Authorization", value = "Bearer {credential}" }
+[[routes.ynab.allow]]
+methods = ["GET", "HEAD"]
+paths = ["/v1/**"]
+
+# In-cluster agent: authenticates with its projected service account token (see agent-example.yaml).
+[clients.hermes]
+kubernetes = { namespace = "hermes", service_account = "hermes" }
+routes = ["ynab"]
+
+# Out-of-cluster agent (e.g. Claude on the workstation): a doorman key, hash only.
+[clients.workstation]
+key_sha256 = "844102d80a777269a75545381b759de00d411405af37c181af7a9f136af4d4e7" # placeholder: `doorman keygen`
+routes = ["ynab"]
+expires = "2027-03-31T00:00:00Z"

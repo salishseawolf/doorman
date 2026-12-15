@@ -1,0 +1,128 @@
+[tools]
+rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "x86_64-unknown-linux-musl,aarch64-unknown-linux-musl" }
+# zig is the C cross-compiler (for aws-lc-sys) that lets one host build static binaries for every arch.
+zig = "0.17.1"
+"aqua:rust-cross/cargo-zigbuild" = "0.25.0"
+# Same version as the docker.io/1password/op image the Containerfile copies op from; used by tests and local runs.
+"aqua:1password/cli" = "2.43.0"
+# Builds the 1Password item JSON in `sa:rotate`, so the new token never appears in argv or the terminal.
+jq = "1.8.2"
+# Renders the example manifests (same version as pi-cluster).
+kubectl = "1.37.4"
+
+[env]
+
+[tasks.fmt]
+description = "Format the code."
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Check formatting and run clippy (warnings are errors)."
+run = ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]
+
+[tasks.test]
+description = "Run unit and end-to-end tests."
+run = "cargo test --locked"
+
+[tasks.build]
+description = "Build static (musl) release binaries for amd64 and arm64 into dist/."
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+for arch in amd64:x86_64 arm64:aarch64; do
+  target="${arch#*:}-unknown-linux-musl"
+  cargo zigbuild --release --locked --target "$target"
+  install -D -m 755 "target/$target/release/doorman" "dist/linux-${arch%%:*}/doorman"
+done
+"""
+
+[tasks.check-config]
+description = "Validate the example config."
+run = "cargo run --quiet -- check --config examples/doorman.toml"
+
+[tasks.manifests]
+description = "Render the example Kubernetes manifests and validate their doorman config."
+run = [
+  "cargo run --quiet -- check --config deploy/kubernetes/doorman.toml",
+  "kubectl kustomize deploy/kubernetes > /dev/null && echo 'kustomize OK'",
+]
+
+[tasks.image]
+description = "HOST: build the multi-arch (amd64 + arm64) image from the dist/ binaries."
+depends = ["build"]
+usage = 'arg "[tag]" default="localhost/doorman:dev"'
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+tag="${usage_tag:-localhost/doorman:dev}"
+podman manifest rm "$tag" 2>/dev/null || true
+podman build --platform linux/amd64,linux/arm64 --manifest "$tag" .
+"""
+
+[tasks."sa:rotate"]
+description = "HOST: create a new expiring, read-only 1Password service account for doorman and store its token in 1Password (never printed)."
+usage = '''
+flag "--vault <vault>" default="Doorman" help="Vault doorman reads secrets from; the account gets read_items on it only"
+flag "--store <vault>" default="Private" help="Your vault that keeps the current token"
+flag "--item <title>" default="Doorman Service Account" help="Item holding the current token (field: credential)"
+flag "--expires <duration>" default="90d" help="Service account lifetime (s/m/h/d/w)"
+'''
+# Review changes to this task before running it: it runs on your workstation with 1Password access,
+# and this file is editable by agents working in the repo.
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+vault="$usage_vault" store="$usage_store" item="$usage_item" expires="$usage_expires"
+name="doorman-$(date +%Y%m%d-%H%M%S)"
+staging="$item (new $name)"
+
+# 1. Create the account and pipe its token (shown only once) straight into a new item.
+if ! op service-account create "$name" --expires-in "$expires" --vault "$vault:read_items" --raw \
+  | jq -Rs --arg title "$staging" --arg name "$name" --arg vault "$vault" \
+        --arg created "$(date +%F)" --arg expires "$expires" '
+      sub("\\\\s+$"; "") as $token
+      | if $token == "" then error("no service account token received") else {
+          title: $title,
+          category: "API_CREDENTIAL",
+          fields: [
+            {id: "credential", type: "CONCEALED", label: "credential", value: $token},
+            {id: "notesPlain", type: "STRING", purpose: "NOTES", label: "notesPlain",
+             value: "1Password service account \\($name): read-only on vault \\($vault), created \\($created), expires in \\($expires)."}
+          ]
+        } end' \
+  | op item create --vault "$store" - >/dev/null; then
+  echo "Failed. If service account '$name' was created, revoke it in 1Password (Developer > Service Accounts)." >&2
+  exit 1
+fi
+
+# 2. Only now retire the previous item and promote the new one, so a failure above never loses the current token.
+if op item get "$item" --vault "$store" >/dev/null 2>&1; then
+  op item edit "$item" --vault "$store" --title "$item (replaced $(date +%F))" >/dev/null
+  echo "Previous token kept as '$item (replaced $(date +%F))'; its notes name the service account to revoke."
+fi
+op item edit "$staging" --vault "$store" --title "$item" >/dev/null
+
+echo "Service account $name (read-only on $vault, expires in $expires)."
+echo "Token: op://$store/$item/credential"
+echo "Next: re-encrypt the deployment's token Secret from that reference, confirm doorman works,"
+echo "then revoke the previous service account in 1Password (Developer > Service Accounts)."
+"""
+
+[tasks.claude]
+description = "Start the Claude Code container for this project."
+raw = true
+# Bash is PID 1 to reap orphaned processes (as in ferry-demo).
+run = """
+podman run -it --rm \
+  --hostname claude-code \
+  --entrypoint /bin/bash \
+  -v "${PWD}:/workspace:z" \
+  -v "claude-home:/root/.claude:z" \
+  -v "claude-mise:/root/.local/share/mise:z" \
+  -v "claude-cache:/root/.cache:z" \
+  -w /workspace \
+  -e TERM -e COLORTERM \
+  --tz local \
+  ghcr.io/salishseawolf/claude-oci:latest \
+  -c 'claude; exit $?'
+"""
